@@ -17,6 +17,12 @@ void Playspace::Rebase( const Mat34 &standing, const Mat34 &seated )
 
 void Playspace::Rebaseline( const Mat34 &standing, const Mat34 &seated )
 {
+	// C(p) = RotateY(p, c) + tc maps the old standing pose onto the new one (both gravity aligned). The move becomes
+	// C * D * C^-1, so the moved poses are C applied to the old moved poses: D'(p) = RotateY(p, yaw) + RotateY(t, c) + tc -
+	// RotateY(tc, yaw). The yaw of the move does not change.
+	const double c = YawOf( standing ) - YawOf( m_standing );
+	const Vec3 tc = standing.translation() - RotateY( m_standing.translation(), c );
+	m_t = RotateY( m_t, c ) + tc - RotateY( tc, m_yaw );
 	m_standing = standing;
 	m_seated = seated;
 }
@@ -133,6 +139,28 @@ bool DoublePressGate::Update( bool held, double now )
 	}
 	m_prevHeld = held;
 	return held && m_active;
+}
+
+double HealLimiter::Replaced( double now )
+{
+	if ( now - m_last > kQuiet )
+		m_backoff = kBackoffMin;
+	m_last = now;
+	size_t keep = 0;
+	for ( double t : m_times )
+		if ( now - t <= kWindow )
+			m_times[keep++] = t;
+	m_times.resize( keep );
+	if ( m_times.size() >= kBurst )
+	{
+		m_times.clear();
+		const double wait = m_backoff;
+		m_until = now + wait;
+		m_backoff = std::fmin( m_backoff * 2, kBackoffMax );
+		return wait;
+	}
+	m_times.push_back( now );
+	return 0;
 }
 
 Mat34 ZeroPoseFromPoses( const Mat34 &raw, const Mat34 &uni )

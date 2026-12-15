@@ -15,8 +15,9 @@ playspace is not changed by moving, so Reset, quitting the mover or a crash alwa
 * The virtual world moves; the chaperone stays where your real room is.
 * **Huge chaperone while moved** (panel toggle, on by default): replaces the play area with a 200 x 200 m square while you are moved, so the chaperone doesn't pop up at the edge of your real play area. The chaperone is also your only warning before a real wall.
 * **No chaperone** (panel toggle, off by default): also turns off SteamVR's chaperone while you are moved. The previous setting is put back on Reset, on quit and on the next start.
-* After a fresh boot, SteamVR keeps forcing the saved floor height until the playspace is re-saved for the current tracking session (what pressing Accept in SteamVR's playspace setup does). The mover does this for you, once, the first time it is needed: it saves your playspace again unchanged, then puts your move back.
+* The Frame puts its saved playspace back on its own from time to time, while it refines its map of your room (every few minutes, more often right after a boot). The mover puts your move back right away, so the world may jump back for a moment. The mover never saves your playspace itself.
 * A recenter or finished room setup becomes the new original. Losing tracking drops the move.
+* **Press Reset before you recenter.** SteamVR computes the recentered playspace from the moved one and saves it, so recentering while moved puts your floor and play area in the wrong place in your real room. To undo it, close SteamVR and copy the last backup from before it happened (named by date and time) over `~/.config/openvr/config/chaperone_info.vrchap`.
 * A backup of your chaperone file is kept in `~/.local/share/frame-mover/backup/`.
 * Moves are not remembered across restarts of the mover.
 

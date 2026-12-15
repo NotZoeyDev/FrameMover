@@ -1,5 +1,4 @@
 #include "app.h"
-#include "backup.h"
 #include "files.h"
 #include "i18n.h"
 #include "log.h"
@@ -24,7 +23,6 @@ constexpr double kResetHoldSeconds = 1.5;
 constexpr double kRebaseDebounce = 0.3;
 constexpr double kResumeAfterPause = 3.0; // seconds before looking at the saved playspace again after another program edited it
 constexpr double kRoomSetupTimeout = 90.0; // seconds of waiting for SteamVR's room setup to report back
-constexpr double kReanchorEcho = 3.0;      // seconds during which commit events are taken as the echo of our own re-anchor
 constexpr double kDegToRad = M_PI / 180.0;
 // The universe id SteamVR gives the dummy chaperone while the headset is not tracking ("Switch to the dummy chaperone universe").
 constexpr uint64_t kDummyUniverse = 424242;
@@ -160,7 +158,7 @@ void App::Rebase()
 
 // SteamVR switched to another tracking universe (relocalization against a saved map, a new tracking world) or reloaded the
 // saved one. What we captured is stale and SteamVR has dropped our preview, but the move is still what the user wants:
-// capture the new saved playspace and put the same move on top of it.
+// capture the new saved playspace and put the same move, relative to it, on top of it.
 void App::Rebaseline()
 {
 	if ( !m_playspace.Moved() )
@@ -210,15 +208,14 @@ void App::CheckUniverse()
 		return;
 	const uint64_t previous = m_universe;
 	m_universe = id;
+	m_universeSwitchedAt = Now();
 	if ( previous == 0 || m_state == MoverState::PausedBySetup )
 		return; // first reading; or SteamVR's room setup is running and will announce its result itself
-	// Losing tracking (the placeholder universe) and coming back starts a new tracking world: raw tracking space is not the
-	// same any more, so a move made in the old one means nothing. Switching between real universes (relocalizing against a
-	// saved map) keeps raw space, so the move survives.
+	// Losing tracking (the placeholder universe) and coming back starts a new tracking world: a move made in the old one
+	// means nothing. Switching between real universes (relocalizing against a saved map) keeps the room, so the move survives,
+	// relative to the saved playspace of the new universe.
 	const bool newWorld = id == kDummyUniverse || previous == kDummyUniverse;
 	logging::Printf( "tracking universe %llu -> %llu\n", (unsigned long long)previous, (unsigned long long)id );
-	if ( newWorld )
-		m_reanchorTried = false; // the next relocalization may need it again
 	ScheduleRebase( newWorld, newWorld ? "new tracking world" : "tracking universe switched" );
 }
 
@@ -266,7 +263,7 @@ void App::ApplyIfChanged()
 // play area is checked separately: it is dropped together with the zero pose, but a zero pose can look right by chance.
 void App::CheckLivePreview( double now )
 {
-	if ( !m_chaperone.PreviewShown() || !m_playspace.Moved() || m_rebaseAt >= 0 || now < m_healBackoffUntil )
+	if ( !m_chaperone.PreviewShown() || !m_playspace.Moved() || m_rebaseAt >= 0 || m_heal.BackingOff( now ) )
 		return;
 	if ( now - m_lastApply < 0.6 || GestureActive() )
 		return; // just written, or being moved right now: the next write fixes it anyway
@@ -278,50 +275,32 @@ void App::CheckLivePreview( double now )
 		return;
 
 	const bool others = m_chaperone.ModifiedByOthers();
-	logging::Printf( "SteamVR replaced the %s %.1f s after our last write (working copy %s ours)\n",
-		poseDiffers ? ( boundsDropped ? "zero pose and play area" : "zero pose" ) : "play area", now - m_lastApply, others ? "NOT" : "still" );
+	if ( poseDiffers )
+	{
+		// What SteamVR put in place of our pose, so a report shows whether it was the saved playspace, only its floor height,
+		// or something else.
+		const Vec3 d = live.translation() - want.translation();
+		const char *kind = NearPose( live, m_playspace.BaseStanding(), 0.01, 0.01 ) ? "the saved playspace"
+			: OnlyHeightDiffers( live, want, 0.01, 0.01 )                          ? "our pose with the saved floor height"
+																				   : "another pose";
+		logging::Printf( "SteamVR replaced the zero pose%s %.1f s after our last write (working copy %s ours): %s, off by (%+.3f %+.3f %+.3f) m, %+.1f deg\n",
+			boundsDropped ? " and play area" : "", now - m_lastApply, others ? "NOT" : "still", kind, d.x, d.y, d.z,
+			std::remainder( YawOf( live ) - YawOf( want ), 2 * M_PI ) / kDegToRad );
+	}
+	else
+		logging::Printf( "SteamVR replaced the play area %.1f s after our last write (working copy %s ours)\n", now - m_lastApply, others ? "NOT" : "still" );
 	if ( others )
 		return; // someone else edited the working copy: the existing "another program" path handles that
-	if ( poseDiffers && OnlyHeightDiffers( live, want, 0.01, 0.01 ) && !m_reanchorTried )
+	if ( const double wait = m_heal.Replaced( now ) )
 	{
-		Reanchor( now );
+		logging::Printf( "SteamVR keeps replacing the playspace; not re-applying for %.0f s\n", wait );
 		return;
 	}
-	m_healTimes.erase( std::remove_if( m_healTimes.begin(), m_healTimes.end(), [now]( double t ) { return now - t > 20.0; } ), m_healTimes.end() );
-	if ( m_healTimes.size() >= 3 )
-	{
-		m_healBackoffUntil = now + 30.0;
-		m_healTimes.clear();
-		logging::Printf( "SteamVR keeps replacing the playspace; not re-applying for 30 s\n" );
-		return;
-	}
-	m_healTimes.push_back( now );
 	if ( m_chaperone.Apply( m_playspace.Standing(), m_playspace.Seated(), m_settings.largeChaperone, m_settings.disableChaperone ) )
 	{
 		m_lastApply = now;
 		logging::Printf( "re-applied the playspace\n" );
 	}
-}
-
-// After the Frame relocalizes into a playspace saved against an older tracking map, SteamVR keeps writing that playspace's
-// floor height into the live standing origin many times a second (x, z and yaw stay ours), so no move can change the height.
-// Committing the saved playspace unchanged, as Accept in SteamVR's playspace setup does, re-anchors it to the current map
-// and that stops. Once per tracking world: if it does not help, the plain re-apply and its back-off take over.
-void App::Reanchor( double now )
-{
-	m_reanchorTried = true;
-	logging::Printf( "SteamVR is holding the floor height of a playspace anchored to an older tracking map; re-anchoring it\n" );
-	const std::string backups = BackupChaperoneFile(); // the file is about to be written: keep what it was
-	if ( backups.empty() )
-	{
-		logging::Printf( "could not back up chaperone_info.vrchap; not re-anchoring\n" );
-		return;
-	}
-	const bool ok = m_chaperone.Reanchor();
-	m_appliedAny = false; // the preview is down either way: the move is written again after the rebase
-	m_reanchoredAt = now;
-	logging::Printf( "%s\n", ok ? "re-anchored; putting the move back" : "SteamVR rejected the commit; putting the move back" );
-	ScheduleRebase( false, "our re-anchor" );
 }
 
 bool App::LiveStanding( Mat34 &out ) const
@@ -377,18 +356,22 @@ void App::HandleSystemEvent( const VREvent_t &ev )
 		break;
 	case VREvent_SeatedZeroPoseReset:
 	case VREvent_StandingZeroPoseReset:
+	{
 		// SteamVR sends these often. Right after we apply a move they can be an echo of our own preview; adopting
 		// them as a new original would silently cancel the move.
 		if ( m_chaperone.PreviewShown() && Now() - m_lastApply < 0.5 && !m_chaperone.ModifiedByOthers() )
 			break;
-		[[fallthrough]];
-	case 807: // RoomSetupCommitted in current OpenVR, formerly RoomSetupFinished.
-		if ( Now() - m_reanchoredAt < kReanchorEcho )
+		// A relocalization sends one too, when it restores the origins of the universe it switched to. Whether the move
+		// survives that is CheckUniverse's call; a recenter from the system menu never switches the universe.
+		const bool bySystemMenu = ev.eventType == VREvent_SeatedZeroPoseReset && ev.data.seatedZeroPoseReset.bResetBySystemMenu;
+		if ( !bySystemMenu && ( CurrentUniverse() != m_universe || Now() - m_universeSwitchedAt < 1.0 ) )
 		{
-			// Our own commit announces itself like a finished room setup; the move stays.
-			ScheduleRebase( false, "our re-anchor" );
+			m_nextUniverseCheck = 0;
 			break;
 		}
+	}
+		[[fallthrough]];
+	case 807: // RoomSetupCommitted in current OpenVR, formerly RoomSetupFinished.
 		// The user recentered or finished room setup: whatever we held is stale and so is the move. Adopt the new
 		// playspace as the original once the burst of events is over.
 		ScheduleRebase( true, VRSystem()->GetEventTypeNameFromEnum( (EVREventType)ev.eventType ) );
@@ -600,7 +583,12 @@ void App::Tick()
 		if ( m_playspace.Moved() && m_rebaseAt < 0 && now >= m_nextExternalCheck )
 		{
 			m_nextExternalCheck = now + 0.25;
-			if ( m_chaperone.ModifiedByOthers() )
+			// Each read of the working copy makes SteamVR's client library log a line (vrclient_frame-mover.txt), so another
+			// program's edits are looked for once a second. The live pose, read from device poses, is checked every time.
+			const bool readWorkingCopy = now >= m_nextWorkingCopyCheck;
+			if ( readWorkingCopy )
+				m_nextWorkingCopyCheck = now + 1.0;
+			if ( readWorkingCopy && m_chaperone.ModifiedByOthers() )
 			{
 				// Not stuck for good: whatever the other program was doing, look at the saved playspace again shortly.
 				logging::Printf( "another program changed the chaperone working copy; pausing for %.0f s\n", kResumeAfterPause );

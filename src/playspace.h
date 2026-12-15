@@ -8,6 +8,8 @@
 // only the virtual world moves.
 
 #include <cmath>
+#include <cstddef>
+#include <vector>
 
 struct Vec3
 {
@@ -31,11 +33,13 @@ Mat34 ZeroPoseFromPoses( const Mat34 &deviceInRaw, const Mat34 &deviceInUniverse
 // True when two poses differ by less than `posTol` meters and `rotTolRad` radians.
 bool NearPose( const Mat34 &a, const Mat34 &b, double posTol, double rotTolRad );
 
-// True when `a` and `b` agree within the tolerances in x, z and rotation but not in height: what SteamVR does when it
-// pins the floor height of a relocalized playspace onto our zero pose.
+// True when `a` and `b` agree within the tolerances in x, z and rotation but not in height: SteamVR put the saved floor
+// height onto our zero pose (logged, so reports show what SteamVR replaced).
 bool OnlyHeightDiffers( const Mat34 &a, const Mat34 &b, double posTol, double rotTolRad );
 // Rotation about +Y by `a` radians. Increases atan2(x, z) of a point by `a`.
 Vec3 RotateY( Vec3 v, double a );
+// Heading of a gravity aligned pose: the `a` of the RotateY its rotation is.
+inline double YawOf( const Mat34 &m ) { return std::atan2( m.m[0][2], m.m[0][0] ); }
 
 // Largest translation component OpenVR accepts in a working-copy zero pose (as used by OVR-AS).
 constexpr double kMaxOffset = 39900.0;
@@ -46,7 +50,9 @@ class Playspace
 public:
 	// Captures the untouched zero poses (what the user had set) and clears all movement.
 	void Rebase( const Mat34 &standing, const Mat34 &seated );
-	// Swaps in new untouched zero poses but keeps the movement: the same D now applies to the new poses.
+	// Swaps in new untouched zero poses but keeps the movement relative to them: whatever carries the old standing pose
+	// onto the new one carries the moved poses too. On the Frame raw space starts at the seated origin of the universe in
+	// use, so a relocalization redefines it and a move kept in raw coordinates would land somewhere else in the room.
 	void Rebaseline( const Mat34 &standing, const Mat34 &seated );
 	// Back to the captured poses.
 	void Reset();
@@ -114,4 +120,28 @@ private:
 	bool m_lastWasTap = false;
 	double m_pressedAt = -1e9;
 	double m_releasedAt = -1e9;
+};
+
+// Whether to put the move back after SteamVR replaced it. On current SteamOS builds the Frame rewrites the live zero pose in
+// short bursts whenever it refines its map of the room (every few minutes, more often after a boot): up to ~4 times within
+// ~10 s. Such bursts are always answered. Only a sustained fight backs off, for longer each time it goes on, and a quiet
+// minute starts that over.
+class HealLimiter
+{
+public:
+	static constexpr double kWindow = 10.0;     // seconds over which re-applies are counted
+	static constexpr size_t kBurst = 6;         // re-applies within the window before backing off
+	static constexpr double kBackoffMin = 5.0;  // seconds; doubles while the fight goes on
+	static constexpr double kBackoffMax = 30.0;
+	static constexpr double kQuiet = 60.0;      // seconds without a replacement after which the back-off starts over
+
+	// SteamVR replaced the move at `now`. Returns 0 to put it back now, otherwise the seconds to leave it alone.
+	double Replaced( double now );
+	bool BackingOff( double now ) const { return now < m_until; }
+
+private:
+	std::vector<double> m_times;
+	double m_backoff = kBackoffMin;
+	double m_last = -1e9;
+	double m_until = -1e9;
 };

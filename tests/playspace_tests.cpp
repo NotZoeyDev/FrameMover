@@ -206,27 +206,48 @@ static void TestRebaseDiscardsMovement()
 	CHECK( Near( ps.Standing().translation(), { 7, 8, 9 } ) );
 }
 
-// SteamVR relocalizes and hands us a new saved playspace: the user's move must still apply, to the new one.
-static void TestRebaselineKeepsMovement()
+// T * m for a yaw-plus-translation T(p) = RotateY(p, yaw) + t.
+static Mat34 Carry( double yaw, Vec3 t, const Mat34 &m )
+{
+	Mat34 out;
+	for ( int col = 0; col < 4; col++ )
+	{
+		Vec3 v = RotateY( { m.m[0][col], m.m[1][col], m.m[2][col] }, yaw );
+		if ( col == 3 )
+			v = v + t;
+		out.m[0][col] = v.x;
+		out.m[1][col] = v.y;
+		out.m[2][col] = v.z;
+	}
+	return out;
+}
+
+// SteamVR relocalizes and hands us the saved playspace in a redefined raw space (on the Frame raw space starts at the
+// universe's seated origin): the moved world must stay where it was relative to the playspace, i.e. in the room.
+static void TestRebaselineKeepsMovementRelativeToThePlayspace()
 {
 	Playspace ps = MakePlayspace();
 	ps.Translate( { 0.4, -0.7, 1.3 } );
 	ps.RotateAbout( { 0.2, 1.6, -0.5 }, 0.8 );
-	const Vec3 offset = ps.Offset();
+	const Mat34 movedStanding = ps.Standing(), movedSeated = ps.Seated();
 	const double yaw = ps.YawDegrees();
-	const Mat34 newStanding = YawedPose( -0.9, { 3, -1.4, 2 } ), newSeated = YawedPose( 0.3, { 2.5, -0.2, 2.2 } );
+	const double reYaw = -1.9;           // how raw space was redefined
+	const Vec3 reT = { 3, -0.4, 2 };
+	const Mat34 newStanding = Carry( reYaw, reT, ps.BaseStanding() ), newSeated = Carry( reYaw, reT, ps.BaseSeated() );
 	ps.Rebaseline( newStanding, newSeated );
 	CHECK( ps.Moved() );
-	CHECK( Near( ps.Offset(), offset ) && std::fabs( ps.YawDegrees() - yaw ) < 1e-9 );
-	CHECK( Near( ps.BaseStanding().translation(), newStanding.translation() ) );
-	const double a = yaw * M_PI / 180.0;
-	for ( Vec3 u : { Vec3{ 0, 0, 0 }, Vec3{ 1, 0.5, -2 }, Vec3{ -3, 1.8, 0.4 } } )
-	{
-		CHECK( Near( ToRaw( ps.Standing(), u ), RotateY( ToRaw( newStanding, u ), a ) + offset ) );
-		CHECK( Near( ToRaw( ps.Seated(), u ), RotateY( ToRaw( newSeated, u ), a ) + offset ) );
-	}
+	CHECK( std::fabs( ps.YawDegrees() - yaw ) < 1e-9 );
+	CHECK( NearPose( ps.Standing(), Carry( reYaw, reT, movedStanding ), 1e-9, 1e-9 ) );
+	CHECK( NearPose( ps.Seated(), Carry( reYaw, reT, movedSeated ), 1e-9, 1e-9 ) );
 	ps.Reset();
-	CHECK( Near( ps.Standing().translation(), newStanding.translation() ) ); // Reset goes back to the new baseline
+	CHECK( NearPose( ps.Standing(), newStanding, 1e-12, 1e-12 ) ); // Reset goes back to the new baseline
+	// Nothing redefined: nothing moves.
+	Playspace same = MakePlayspace();
+	same.Translate( { 1, 0.2, -3 } );
+	same.RotateAbout( { 0.5, 0, 0.5 }, 2.5 );
+	const Mat34 before = same.Standing();
+	same.Rebaseline( same.BaseStanding(), same.BaseSeated() );
+	CHECK( NearPose( same.Standing(), before, 1e-12, 1e-12 ) );
 }
 
 static void TestRangeLimit()
@@ -291,8 +312,8 @@ static void TestAfterDoublePressThirdPressIsAFirstPressAgain()
 	CHECK( again[6] && again[7] );
 }
 
-// SteamVR pinning the floor height (x, z, yaw ours, height replaced) must be told apart from any other replacement, because
-// only that one makes the mover re-anchor (commit) the saved playspace.
+// SteamVR pinning the floor height (x, z, yaw ours, height replaced) must be told apart from any other replacement in the
+// mover's report of what SteamVR replaced.
 static void TestOnlyHeightDiffersSeparatesPinnedFloorFromOtherReplacements()
 {
 	const Mat34 ours = YawedPose( 0.9, { 0.22, -1.26, 0.06 } );
@@ -308,6 +329,46 @@ static void TestOnlyHeightDiffersSeparatesPinnedFloorFromOtherReplacements()
 	Mat34 tiny = ours;
 	tiny.m[1][3] += 0.005; // below the tolerance: float noise, not pinning
 	CHECK( !OnlyHeightDiffers( tiny, ours, 0.01, 0.01 ) );
+}
+
+// The map-refinement bursts seen on SteamOS 20261201 (4 replacements within 5 s, every 5 minutes) must always be answered,
+// never leave the user unmoved for a back-off.
+static void TestHealLimiterAlwaysAnswersRefinementBursts()
+{
+	HealLimiter h;
+	for ( double burst = 0; burst < 3600; burst += 300 )
+		for ( double t : { 0.0, 0.8, 1.6, 4.9 } )
+		{
+			CHECK( !h.BackingOff( burst + t ) );
+			CHECK( h.Replaced( burst + t ) == 0 );
+		}
+	// back to back bursts 30 s apart (15:58:50 / 15:59:22 on the device) still stay under the limit
+	HealLimiter b;
+	for ( double t : { 0.0, 0.8, 1.6, 2.4, 32.0, 35.0, 39.9, 40.7 } )
+		CHECK( b.Replaced( t ) == 0 );
+}
+
+// Something that keeps replacing the pose without end gets a back-off that grows to 30 s, and starts over after a quiet minute.
+static void TestHealLimiterBacksOffSustainedFights()
+{
+	HealLimiter h;
+	double now = 0;
+	std::vector<double> waits;
+	while ( waits.size() < 5 )
+	{
+		if ( !h.BackingOff( now ) )
+			if ( const double wait = h.Replaced( now ) )
+			{
+				waits.push_back( wait );
+				CHECK( h.BackingOff( now + wait - 0.01 ) && !h.BackingOff( now + wait ) );
+			}
+		now += 0.85; // detection cadence of the app
+	}
+	CHECK( waits == ( std::vector<double>{ 5, 10, 20, 30, 30 } ) );
+	now += HealLimiter::kQuiet + 1;
+	for ( size_t i = 0; i < HealLimiter::kBurst; i++, now += 0.85 )
+		CHECK( h.Replaced( now ) == 0 );
+	CHECK( h.Replaced( now ) == HealLimiter::kBackoffMin );
 }
 
 // The live zero pose recovered from a device's raw and universe poses equals the zero pose that produced them, which is how
@@ -402,9 +463,11 @@ int main()
 	TestRotateAboutPivotComposesWithDrag();
 	TestResetRestoresOriginalExactly();
 	TestRebaseDiscardsMovement();
-	TestRebaselineKeepsMovement();
+	TestRebaselineKeepsMovementRelativeToThePlayspace();
 	TestOnlyHeightDiffersSeparatesPinnedFloorFromOtherReplacements();
 	TestRangeLimit();
+	TestHealLimiterAlwaysAnswersRefinementBursts();
+	TestHealLimiterBacksOffSustainedFights();
 	if ( g_failures )
 	{
 		printf( "%d check(s) failed\n", g_failures );

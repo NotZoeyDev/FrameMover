@@ -168,17 +168,6 @@ bool Chaperone::Capture( Mat34 &standing, Mat34 &seated, bool keepSettingOverrid
 	return true;
 }
 
-// The editor's Accept, without changes: the saved playspace (walls and origins exactly where they are in the room) is
-// committed again, which makes SteamVR store it relative to the tracking map it uses now.
-bool Chaperone::Reanchor()
-{
-	IVRChaperoneSetup *cs = VRChaperoneSetup();
-	Mat34 standing, seated;
-	if ( !cs || !Capture( standing, seated, true ) )
-		return false;
-	return cs->CommitWorkingCopy( EChaperoneConfigFile_Live );
-}
-
 bool Chaperone::Apply( const Mat34 &standing, const Mat34 &seated, bool largeChaperone, bool disableChaperone )
 {
 	IVRChaperoneSetup *cs = VRChaperoneSetup();

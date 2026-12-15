@@ -48,7 +48,6 @@ private:
 	void ApplyIfChanged();
 	void CheckLivePreview( double now ); // is SteamVR still using the playspace we applied? re-apply if it silently dropped it
 	bool LiveStanding( Mat34 &out ) const; // the standing zero pose SteamVR really uses, from the headset's poses
-	void Reanchor( double now );           // re-anchor the saved playspace to the current tracking map (see app.cpp)
 	void Pause( bool restore );
 	void Pulse( bool bothHands );
 
@@ -84,21 +83,20 @@ private:
 	bool m_rebaseDropsMove = false; // some pending trigger means the move must go (new original), not just be re-based
 	std::string m_rebaseWhy;      // what triggered the pending rebase, for the log
 	uint64_t m_universe = 0;      // the tracking universe seen last
+	double m_universeSwitchedAt = -10; // when m_universe last changed
 	double m_nextUniverseCheck = 0;
 	double m_pinBindingsAt = -1;  // when to re-pin the saved bindings after SteamVR reloaded them, or -1
 	double m_nextRetry = 0;       // next attempt to get a playspace while waiting
 	double m_nextExternalCheck = 0;
+	double m_nextWorkingCopyCheck = 0; // next read of the working copy for edits by other programs
 	double m_resetHeldSince = -1;
 	bool m_resetFired = false;
 
 	Vec3 m_appliedOffset;
 	double m_appliedYaw = 0;
 	bool m_appliedAny = false;
-	std::vector<double> m_healTimes; // recent self-repairs, for the back-off
-	double m_healBackoffUntil = 0;
+	HealLimiter m_heal; // when to stop putting the move back after SteamVR replaced it
 	double m_lastApply = -10; // when we last wrote a preview; used to tell our own echo events from outside changes
-	bool m_reanchorTried = false; // re-anchored once in this tracking world already
-	double m_reanchoredAt = -10;  // when; commit events right after it are our own echo
 
 	// dashboard panel
 	vr::VROverlayHandle_t m_panel = vr::k_ulOverlayHandleInvalid;
