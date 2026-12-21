@@ -16,6 +16,8 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BUILD=${BUILD_DIR:-$ROOT/build}
 OUT=${1:-$BUILD/FrameMover-installer-$ARCH.AppImage}
 APPDIR=$BUILD/AppDir
+# The release version, from project() in CMakeLists.txt; appimagetool stores it as X-AppImage-Version.
+VERSION=$(sed -n 's/^project(frame-mover VERSION \([0-9.]*\).*/\1/p' "$ROOT/CMakeLists.txt")
 
 cmake -S "$ROOT" -B "$BUILD" -DCMAKE_BUILD_TYPE="${BUILD_TYPE:-MinSizeRel}" -DBUILD_TESTING=OFF >/dev/null
 cmake --build "$BUILD" -j --target frame-mover
@@ -38,7 +40,7 @@ if [ -z "$TOOL" ]; then
 fi
 
 # Extract-and-run so building does not need FUSE.
-ARCH=$ARCH APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" "$APPDIR" "$OUT"
+ARCH=$ARCH VERSION=$VERSION APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" "$APPDIR" "$OUT"
 
 # Refuse to hand out an image that would not start on the Frame.
 for f in "$APPDIR/usr/bin/frame-mover" "$OUT"; do
@@ -47,4 +49,4 @@ for f in "$APPDIR/usr/bin/frame-mover" "$OUT"; do
 		exit 1
 	fi
 done
-echo "built $OUT"
+echo "built $OUT (FrameMover $VERSION)"
